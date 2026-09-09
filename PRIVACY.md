@@ -1,6 +1,6 @@
 # Privacy Policy — ETHZ Auto-Login
 
-**Last updated:** March 17, 2026
+**Last updated:** September 9, 2026
 
 ## What data we collect
 None. This extension does not collect, transmit, or store any data externally.
@@ -23,9 +23,11 @@ Extension local storage is:
 
 ## What the extension does with login pages
 The extension helps with ETHZ login flows locally:
+- **ETH Authentication password forms** on `https://access.ethz.ch/idpauthapp/`: uses the password filled by the browser password manager or fills explicitly stored extension credentials, then submits; subsequent multi-factor challenges are left to the user
 - **Shibboleth login forms** on `aai-logon.ethz.ch`: uses the password filled by the browser password manager or fills explicitly stored extension credentials, then submits
 - **LDAP login forms** on `gitlab.inf.ethz.ch`: uses the password filled by the browser password manager or fills explicitly stored extension credentials, then submits
-- **WAYF organisation selection** on `wayf.switch.ch` and embedded org pickers on ETHZ sites
+- **WAYF organisation selection** on `wayf.switch.ch` and embedded org pickers on ETHZ login URLs
+- **Logout detection** on all `*.ethz.ch` pages via a minimal script (no credential access)
 
 The extension does not fetch or decrypt passwords from the browser password manager; it only uses the values the browser autofills into the login form.
 
@@ -44,7 +46,7 @@ This extension makes **zero** network requests. It does not contact any external
 | Permission | Why |
 |---|---|
 | `storage` | Save local setup, pause, failure state, and optional extension-stored credentials |
-| `*://*.ethz.ch/*` | Detect ETHZ login flows and submit after browser autofill or opt-in extension fill |
+| `*://*.ethz.ch/*` | Detect logout clicks (minimal script); login automation runs only on IdP, GitLab LDAP, Moodle WAYF, and Shibboleth/SAML URLs |
 | `*://wayf.switch.ch/*` | Auto-select ETH Zurich on the SWITCH AAI org picker |
 
 ## Open source

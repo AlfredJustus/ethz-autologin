@@ -10,6 +10,7 @@
   const sessionStorage = ext.storage.session || ext.storage.local;
   const AUTOFILL_WAIT_MS = 5000;
   const AUTOFILL_POLL_MS = 150;
+  const LOGIN_FORM_WAIT_MS = 15000;
   const EMBEDDED_WAYF_RETRY_MS = 3000;
   const EMBEDDED_WAYF_RETRY_INTERVAL_MS = 150;
   const PASSWORD_MANAGER_MODE = 'password_manager';
@@ -33,7 +34,12 @@
   ];
 
   // ── Detection helpers ──
-  const isIdpPage = () => TRUSTED_IDP_HOSTS.includes(location.hostname);
+  const isAccessAuthUrl = (url) =>
+    url.protocol === 'https:' && url.hostname === 'access.ethz.ch' &&
+    (url.pathname === '/idpauthapp' || url.pathname.startsWith('/idpauthapp/'));
+
+  const isAccessAuthPage = () => isAccessAuthUrl(location);
+  const isIdpPage = () => TRUSTED_IDP_HOSTS.includes(location.hostname) || isAccessAuthPage();
 
   // Detects SAML POST-back pages — hidden forms that need a click to continue.
   // These are NOT user-facing login pages. They contain a hidden SAMLResponse/SAMLRequest
@@ -51,7 +57,7 @@
   // These have a dropdown to select your institution before triggering the SSO flow.
   const ETH_IDP_VALUE = 'https://aai-logon.ethz.ch/idp/shibboleth';
   const ETH_IDP_TEXT = /ETH Z(u|ü)rich/i;
-  const submittedWayfPages = new Set();
+  const LOGIN_ERROR_PATTERN = /incorrect.*password|wrong.*password|invalid.*credentials|authentication.*failed|login.*failed|falsches.*passwort|anmeldung.*fehlgeschlagen/i;
 
   const isEthIdpValue = (value) =>
     (value || '').includes(ETH_IDP_VALUE) || ETH_IDP_TEXT.test(value || '');
@@ -104,9 +110,10 @@
     return `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.name || ''}`;
   };
 
-  const isPotentialEmbeddedWayfPage = () =>
-    location.pathname.includes('/auth/shibboleth/login.php') ||
-    !!document.querySelector('form#login select#idp[name="idp"], select[name="user_idp"], select#userIdPSelection, select[name="idp"], select#idp, input#userIdPSelection_iddtext, input.idd_textbox');
+  const isPotentialEmbeddedWayfPage = () => {
+    if (location.pathname.includes('/auth/shibboleth/login.php')) return true;
+    return !!getEmbeddedWayfControl();
+  };
 
   const findWayfSubmitButton = (form) => {
     if (!form) return null;
@@ -149,20 +156,18 @@
     submitBtn?.click();
   };
 
+  const notifyLoginSucceeded = () => {
+    ext.runtime.sendMessage({ type: 'LOGIN_SUCCEEDED' });
+  };
+
   const submitEmbeddedWayf = (wayf) => {
     const guardKey = 'ethz_wayf_guard_' + location.origin + location.pathname;
-    if (submittedWayfPages.has(guardKey)) return;
-
-    submittedWayfPages.add(guardKey);
     sessionStorage.get([guardKey], (guardResult) => {
       const lastSubmit = guardResult[guardKey] || 0;
       if (Date.now() - lastSubmit < 30000) return; // Already tried in last 30s — stop
 
       const submitBtn = findWayfSubmitButton(wayf.form);
-      if (!submitBtn) {
-        submittedWayfPages.delete(guardKey);
-        return;
-      }
+      if (!submitBtn) return;
 
       if (wayf.option) {
         wayf.control.value = wayf.option.value;
@@ -179,6 +184,7 @@
 
       sessionStorage.set({ [guardKey]: Date.now() });
       showOverlay();
+      notifyLoginSucceeded();
       setTimeout(() => submitWayfForm(wayf.form, submitBtn), 300);
     });
   };
@@ -214,8 +220,14 @@
       if (trySubmitEmbeddedWayf(previouslyFailed)) stop();
     };
 
+    const observeTarget =
+      document.querySelector('form#login') ||
+      getEmbeddedWayfControl()?.form ||
+      document.body;
+    if (!observeTarget) return false;
+
     observer = new MutationObserver(attempt);
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(observeTarget, { childList: true, subtree: true });
     intervalId = setInterval(attempt, EMBEDDED_WAYF_RETRY_INTERVAL_MS);
     timeoutId = setTimeout(stop, EMBEDDED_WAYF_RETRY_MS);
 
@@ -242,11 +254,42 @@
     return null;
   };
 
-  const hasLoginForm = () => {
-    const u = findFirstMatch(USERNAME_SELECTORS);
-    const p = findFirstMatch(PASSWORD_SELECTORS);
-    return !!(u && p);
+  const getIdpLoginFields = () => {
+    if (isAccessAuthPage()) {
+      // Match the observed ETH Access password form, not later MFA challenges.
+      const form = document.querySelector('form#dataForm');
+      if (!form || form.method.toLowerCase() !== 'post') return null;
+      let action;
+      try {
+        action = new URL(form.action, location.href);
+      } catch {
+        return null;
+      }
+      if (action.origin !== location.origin || !isAccessAuthUrl(action)) return null;
+
+      const userField = form.querySelector('input[name="com.siemens.dxa.applications.web.authn.challenging.username"][type="text"]');
+      const passField = form.querySelector('input[name="com.siemens.dxa.applications.web.authn.challenging.response"][type="password"][autocomplete="current-password"]');
+      const submitButton = form.querySelector('button[type="submit"]');
+      if (!userField || !passField || !submitButton ||
+          userField.disabled || passField.disabled || userField.readOnly || passField.readOnly) return null;
+      // The observed button uses the form destination without overrides.
+      if (submitButton.hasAttribute('formaction') || submitButton.hasAttribute('formmethod')) return null;
+      return { userField, passField, submitButton };
+    }
+
+    const userField = findFirstMatch(USERNAME_SELECTORS);
+    const passField = findFirstMatch(PASSWORD_SELECTORS);
+    if (!userField || !passField) return null;
+    return { userField, passField, submitButton: findSubmitButton() };
   };
+
+  const hasLoginForm = () => !!getIdpLoginFields();
+
+  const isLoginAutomationPage = () =>
+    (isIdpPage() && hasLoginForm()) ||
+    isLdapLoginPage() ||
+    isSamlPostBack() ||
+    isPotentialEmbeddedWayfPage();
 
   const dispatchFieldEvents = (el) => {
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -276,32 +319,12 @@
     );
   };
 
-  // ── Logout detection ──
-  // Watches for clicks on logout links/buttons. On click, notifies the background
-  // script which stores a 30-second bypass window in extension session storage.
-  // This survives the page navigation (unlike JS variables) but expires quickly
-  // (unlike the old 10-minute local-storage approach).
-  const LOGOUT_PATTERN = /log\s*out|sign\s*out|abmelden|ausloggen|d[eé]connexion/i;
-
-  const watchForLogout = () => {
-    document.addEventListener('click', (e) => {
-      const target = e.target.closest('a, button');
-      if (!target) return;
-
-      const text = target.textContent || '';
-      const href = target.getAttribute('href') || '';
-
-      if (LOGOUT_PATTERN.test(text) || LOGOUT_PATTERN.test(href) ||
-        href.includes('logout') || href.includes('Logout') ||
-          href.includes('Shibboleth.sso/Logout')) {
-        // Tell background to set the bypass timestamp
-        ext.runtime.sendMessage({ type: 'LOGOUT_DETECTED' });
-      }
-    }, true); // capture phase — fires before navigation
-  };
-
   // ── Detect login errors on the page ──
   const hasLoginError = () => {
+    if (isAccessAuthPage()) {
+      const errors = document.querySelector('form#dataForm #failList');
+      if (errors && errors.offsetParent !== null && errors.textContent.trim()) return true;
+    }
     const errorSelectors = [
       '.login-error',
       '.error-message',
@@ -315,8 +338,11 @@
       const el = document.querySelector(sel);
       if (el && el.offsetParent !== null) return true;
     }
-    const body = document.body?.textContent || '';
-    return /incorrect.*password|wrong.*password|invalid.*credentials|authentication.*failed|login.*failed|falsches.*passwort|anmeldung.*fehlgeschlagen/i.test(body);
+    const loginForm =
+      getIdpLoginFields()?.userField.closest('form') ||
+      document.querySelector('form');
+    if (!loginForm) return false;
+    return LOGIN_ERROR_PATTERN.test(loginForm.textContent || '');
   };
 
   // ── Toast notification system ──
@@ -533,12 +559,23 @@
     });
   };
 
+  let stopCredentialWait = () => {};
+  let credentialSubmitTimeout = null;
+
+  const scheduleCredentialSubmit = (submitButton) => {
+    credentialSubmitTimeout = setTimeout(() => {
+      credentialSubmitTimeout = null;
+      submitButton.click();
+    }, 300);
+  };
+
   const waitForAutofillAndSubmit = ({ userField, passField, submitButton }) => {
     if (!userField || !passField || !submitButton) return;
 
     let intervalId = null;
     let timeoutId = null;
     let settled = false;
+    let dispatching = false;
 
     const cleanup = () => {
       if (intervalId) clearInterval(intervalId);
@@ -549,18 +586,30 @@
       passField.removeEventListener('change', trySubmit);
     };
 
+    stopCredentialWait = () => {
+      settled = true;
+      cleanup();
+    };
+
     function trySubmit() {
-      if (settled) return;
+      if (settled || dispatching) return;
       if (!userField.value.trim() || !passField.value) return;
 
-      dispatchFieldEvents(userField);
-      dispatchFieldEvents(passField);
+      // Our synthetic input/change events also reach the listeners below.
+      dispatching = true;
+      try {
+        dispatchFieldEvents(userField);
+        dispatchFieldEvents(passField);
+      } finally {
+        dispatching = false;
+      }
       if (submitButton.disabled) return;
 
       settled = true;
       cleanup();
       showOverlay();
-      setTimeout(() => submitButton.click(), 300);
+      notifyLoginSucceeded();
+      scheduleCredentialSubmit(submitButton);
     }
 
     const handleTimeout = () => {
@@ -589,7 +638,8 @@
     dispatchFieldEvents(passField);
 
     if (!submitButton.disabled) {
-      setTimeout(() => submitButton.click(), 300);
+      notifyLoginSucceeded();
+      scheduleCredentialSubmit(submitButton);
     }
   };
 
@@ -602,16 +652,26 @@
 
   // ── Main logic ──
   const run = () => {
-    // Always watch for logout clicks on any ETHZ page
-    watchForLogout();
+    if (location.hostname === 'access.ethz.ch' &&
+        (!isAccessAuthPage() || !getIdpLoginFields())) return;
+    if (!isLoginAutomationPage()) return;
 
-    ext.storage.local.get(
-      ['ethz_login_mode', 'ethz_username', 'ethz_password', 'ethz_password_manager_enabled', 'ethz_login_failed', 'ethz_automation_paused_until'],
-      (result) => {
+    const onCredentialPage = (isIdpPage() && hasLoginForm()) || isLdapLoginPage();
+    const storageKeys = [
+      'ethz_login_mode',
+      'ethz_password_manager_enabled',
+      'ethz_login_failed',
+      'ethz_automation_paused_until'
+    ];
+    if (onCredentialPage) {
+      storageKeys.push('ethz_username', 'ethz_password');
+    }
+
+    ext.storage.local.get(storageKeys, (result) => {
         const loginMode = getLoginMode(result);
         const usesStoredCredentials = loginMode === EXTENSION_STORAGE_MODE;
         const enabled = loginMode === PASSWORD_MANAGER_MODE ||
-          (usesStoredCredentials && !!(result.ethz_username && result.ethz_password));
+          (usesStoredCredentials && (!onCredentialPage || !!(result.ethz_username && result.ethz_password)));
         const previouslyFailed = !!result.ethz_login_failed;
 
         if (isAutomationPaused(result.ethz_automation_paused_until)) return;
@@ -666,9 +726,7 @@
               return;
             }
 
-            const userField = findFirstMatch(USERNAME_SELECTORS);
-            const passField = findFirstMatch(PASSWORD_SELECTORS);
-            const submitButton = findSubmitButton();
+            const { userField, passField, submitButton } = getIdpLoginFields();
 
             if (usesStoredCredentials) {
               fillAndSubmitStoredCredentials({
@@ -694,6 +752,7 @@
             if (samlForm) {
               const submitBtn = samlForm.querySelector('input[type="submit"], button[type="submit"]');
               if (submitBtn) {
+                notifyLoginSucceeded();
                 setTimeout(() => submitBtn.click(), 100);
               }
             }
@@ -724,18 +783,56 @@
           // ─── Embedded WAYF / org-selection pages ───
           // E.g., Moodle's /auth/shibboleth/login.php with a dropdown to pick ETH Zurich.
           // Auto-select ETH Zurich and submit, with loop guard.
-          if (watchForEmbeddedWayf(previouslyFailed)) {
-            return;
-          }
-
-          // ─── Normal ETHZ page — login succeeded ───
-          if (!isIdpPage() && !isSamlPostBack() && !isShibbolethEndpoint()) {
-            ext.runtime.sendMessage({ type: 'LOGIN_SUCCEEDED' });
-          }
+          watchForEmbeddedWayf(previouslyFailed);
         });
-      }
-    );
+    });
   };
 
-  run();
+  let formWaitInterval = null;
+  let formWaitTimeout = null;
+
+  const stopFormWait = () => {
+    clearInterval(formWaitInterval);
+    clearTimeout(formWaitTimeout);
+    formWaitInterval = null;
+    formWaitTimeout = null;
+  };
+
+  const stopPendingLogin = () => {
+    stopFormWait();
+    stopCredentialWait();
+    clearTimeout(credentialSubmitTimeout);
+    credentialSubmitTimeout = null;
+  };
+
+  const start = () => {
+    stopPendingLogin();
+    if (!isAccessAuthPage()) {
+      run();
+      return;
+    }
+
+    // Redirect destinations can render or enable the form after document_end.
+    // Stop as soon as it is ready; run() still checks setup, failure and logout.
+    let handled = false;
+    const attempt = () => {
+      if (handled) return true;
+      if (!getIdpLoginFields()) return false;
+      handled = true;
+      stopFormWait();
+      run();
+      return true;
+    };
+
+    if (attempt()) return;
+    formWaitInterval = setInterval(attempt, AUTOFILL_POLL_MS);
+    formWaitTimeout = setTimeout(stopFormWait, LOGIN_FORM_WAIT_MS);
+  };
+
+  window.addEventListener('pagehide', stopPendingLogin);
+  window.addEventListener('pageshow', (event) => {
+    // Cached documents do not execute the content script again on restoration.
+    if (event.persisted && isAccessAuthPage()) start();
+  });
+  start();
 })();

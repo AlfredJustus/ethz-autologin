@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ETHZ Auto-Login",
-  "version": "3.0",
+  "version": "3.2",
   "description": "Automatically continues ETHZ login flows with browser-saved passwords or opt-in stored credentials",
   "permissions": ["storage"],
   "host_permissions": [
@@ -9,7 +9,7 @@
     "*://wayf.switch.ch/*"
   ],
   "background": {
-    "scripts": ["background.js"]
+    "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
@@ -22,6 +22,18 @@
   "content_scripts": [
     {
       "matches": ["*://*.ethz.ch/*"],
+      "js": ["logout-watch.js"],
+      "run_at": "document_end"
+    },
+    {
+      "matches": [
+        "https://access.ethz.ch/idpauthapp",
+        "https://access.ethz.ch/idpauthapp/*",
+        "*://aai-logon.ethz.ch/*",
+        "*://gitlab.inf.ethz.ch/*",
+        "*://*.ethz.ch/*/auth/shibboleth/login.php*",
+        "*://*.ethz.ch/*/Shibboleth.sso/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_end"
     },
@@ -36,14 +48,5 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png",
     "256": "icons/icon256.png"
-  },
-  "browser_specific_settings": {
-    "gecko": {
-      "id": "ethz-autologin@example.local",
-      "strict_min_version": "142.0",
-      "data_collection_permissions": {
-        "required": ["none"]
-      }
-    }
   }
 }
